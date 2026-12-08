@@ -32,6 +32,7 @@ function engineBeneath(on: On): void {
   })
   on('turn.complete', () => ({ text: '' }))
   on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
   on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
     const { Text } = $.ui.resolve(e)
     return <Text>engine</Text>
@@ -223,6 +224,97 @@ describe('band', () => {
 
     await spawn($, 'Second')
     expect(await ui.find({ type: 'Text', text: '0/1' })).toBeDefined()
+  })
+})
+
+describe('long chat', () => {
+  const IDLE = { ...BAND, props: { ...BAND.props, isWorking: false } }
+  const SUMMARY = [{ role: 'user' as const, text: 'Summary of the chat so far', toolUses: [] }]
+
+  const measure = ($: Engine, tokens: number) =>
+    $.session.measure({ context: { tokens, window: 1_000_000 }, rateLimits: [], changed: ['context'] })
+
+  const shown = async ($: Engine, surface: 'terminal' | 'desktop'): Promise<string> => {
+    const ui = await $.ui.mount({ ...IDLE, surface })
+    const text = (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' ')
+    await ui.unmount()
+    return text
+  }
+
+  test('suggests /compact or /clear once the chat passes 100k tokens, red past 150k', async ($, on) => {
+    engineBeneath(on)
+    await measure($, 80_000)
+    expect(await shown($, 'terminal')).toBe('engine')
+
+    await measure($, 120_000)
+    for (const surface of SURFACES) {
+      const ui = await $.ui.mount({ ...IDLE, surface })
+      const text = (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' ')
+      expect(text).toContain('Long chat')
+      expect(text).toContain('120k tokens re-sent each message · /compact to keep going, /clear for a new task')
+      expect((await ui.find({ type: 'Text', text: '◆' }))?.props.color).toBe('#C9A227')
+      expect(await ui.find({ key: 'compact' })).toBeDefined()
+      await ui.unmount()
+    }
+
+    await measure($, 160_000)
+    const ui = await $.ui.mount({ ...IDLE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: '◆' }))?.props.color).toBe('#D0453F')
+  })
+
+  test('sits under the progress bar and offers Compact only between turns', async ($, on) => {
+    mock.clock(on, { now: 0 })
+    engineBeneath(on)
+    await progress($, { title: 'Rename mod', steps: STEPS })
+    await measure($, 120_000)
+
+    const working = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const text = (await working.findAll({ type: 'Text' })).map(t => t.text).join(' ')
+    expect(text).toContain('Rename mod')
+    expect(text).toContain('Long chat')
+    expect(await working.find({ key: 'compact' })).toBeUndefined()
+  })
+
+  test('✕ hides it until the chat crosses the next mark', async ($, on) => {
+    engineBeneath(on)
+    await measure($, 120_000)
+    const ui = await $.ui.mount({ ...IDLE, surface: 'terminal' })
+    await ui.press({ key: 'hide-long-chat' })
+    expect(await shown($, 'terminal')).toBe('engine')
+
+    await measure($, 140_000)
+    expect(await shown($, 'terminal')).toBe('engine')
+
+    await measure($, 160_000)
+    expect(await shown($, 'terminal')).toContain('Long chat')
+  })
+
+  test('the Compact button compacts the chat and the line goes away', async ($, on) => {
+    engineBeneath(on)
+    let compactions = 0
+    on('session.compact', () => {
+      compactions++
+      return { messages: SUMMARY }
+    })
+    await measure($, 120_000)
+    const ui = await $.ui.mount({ ...IDLE, surface: 'terminal' })
+    await ui.press({ key: 'compact' })
+    expect(compactions).toBe(1)
+    expect(await shown($, 'terminal')).toBe('engine')
+  })
+
+  test('/compact and /clear reset it', async ($, on) => {
+    engineBeneath(on)
+    on('session.compact', () => ({ messages: SUMMARY }))
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+
+    await measure($, 120_000)
+    await $.session.compact({ trigger: 'manual', messages: SUMMARY })
+    expect(await shown($, 'terminal')).toBe('engine')
+
+    await measure($, 120_000)
+    await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } })
+    expect(await shown($, 'terminal')).toBe('engine')
   })
 })
 

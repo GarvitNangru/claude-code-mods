@@ -1,6 +1,6 @@
 # Agent Monitor
 
-Claude Code shows a spinner while it works, but nothing that tells you how far along a longer task is. Agent Monitor adds a progress bar above the prompt that fills as Claude finishes each step, and a panel that shows the whole plan and every subagent in the session.
+Claude Code shows a spinner while it works, but nothing that tells you how far along a longer task is. Agent Monitor adds a progress bar above the prompt that fills as Claude finishes each step, a panel that shows the whole plan and every subagent in the session, and a reminder to `/compact` or `/clear` once a chat gets long.
 
 ## The bar above the prompt
 
@@ -41,6 +41,21 @@ Subagents · 1 running · 1 finished · ≈$0.13
 ```
 
 In the Claude Code desktop app, the bar and the subagent rows are drawn as graphics, with a small crab that walks while work is going on.
+
+## Long chats
+
+Every message re-sends the whole conversation, so a long chat uses more of your limits with each message. Once the main chat's context passes 100k tokens, a line appears above the prompt, under the progress bar if one is showing:
+
+```
+◆ Long chat · 120k tokens re-sent each message · /compact to keep going, /clear for a new task  Compact ✕
+```
+
+- The ◆ is amber from 100k and red from 150k.
+- Compact does the same as `/compact`. It shows only between turns, since a chat can't be compacted while Claude is working.
+- ✕ hides the line until the chat passes the next mark.
+- The line goes away after `/compact`, `/clear` or an automatic compaction.
+
+The marks are fixed and don't depend on your auto-compact setting. Anthropic doesn't publish a number for this. Their advice is to `/clear` between unrelated tasks and `/compact` when continuing a long one. Common community advice is to compact at about 40–70% of a 200k window rather than waiting for auto-compact. 100k and 150k are 50% and 75% of that.
 
 ## Installing
 

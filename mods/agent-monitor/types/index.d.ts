@@ -29,6 +29,12 @@ export type Plan = {
   isHidden: boolean
 }
 
+export type ContextLoad = {
+  tokens: number
+  dismissedLevel: number
+  isCompacting: boolean
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'agent-monitor': {
@@ -37,6 +43,7 @@ declare module 'claude-code' {
       plan: Plan | null
       isDoneCollapsed: boolean
       now: number
+      context: ContextLoad
     }
   }
 }

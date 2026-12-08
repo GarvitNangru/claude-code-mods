@@ -11,7 +11,7 @@
     {
       "name": "agent-monitor",
       "source": "./mods/agent-monitor",
-      "description": "A progress bar that fills as Claude works through a task, plus a panel with the plan and every subagent."
+      "description": "A progress bar that fills as Claude works through a task, a panel with the plan and every subagent, and a reminder to /compact or /clear once a chat gets long."
     },
     {
       "name": "readable-layout",

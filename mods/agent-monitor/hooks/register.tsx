@@ -1,13 +1,16 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentStatus, EngineInterface, ModelUsage, Register } from 'claude-code'
 
-import type { AgentRun, Plan, RunStatus } from '../types'
+import type { AgentRun, ContextLoad, Plan, RunStatus } from '../types'
+
+const FRESH_CONTEXT: ContextLoad = { tokens: 0, dismissedLevel: 0, isCompacting: false }
 
 const runs = atom({ plugin: 'agent-monitor', key: 'runs' } as const, [])
 const wave = atom({ plugin: 'agent-monitor', key: 'wave' } as const, { ids: [], isHidden: true })
 const plan = atom({ plugin: 'agent-monitor', key: 'plan' } as const, null)
 const isDoneCollapsed = atom({ plugin: 'agent-monitor', key: 'isDoneCollapsed' } as const, false)
 const now = atom({ plugin: 'agent-monitor', key: 'now' } as const, 0)
+const context = atom({ plugin: 'agent-monitor', key: 'context' } as const, FRESH_CONTEXT)
 
 const PANE = 'agent-monitor'
 const PROGRESS_TOOL = 'mcp__agent-monitor__progress'
@@ -16,6 +19,9 @@ const CLAY = '#D97757'
 const DONE = '#3B9C5F'
 const FAIL = '#D0453F'
 const INK = '#1F1E1D'
+const AMBER = '#C9A227'
+const LONG_CHAT_AT = 100_000
+const VERY_LONG_CHAT_AT = 150_000
 const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif"
 
 const STATUS_COLOR: Record<RunStatus, string> = { running: CLAY, done: DONE, stopped: '#8A8A86', failed: FAIL }
@@ -119,6 +125,8 @@ const summarize = (list: AgentRun[], at: number) => {
 }
 
 type Summary = ReturnType<typeof summarize>
+
+const chatLevel = (tokens: number): number => (tokens >= VERY_LONG_CHAT_AT ? 2 : tokens >= LONG_CHAT_AT ? 1 : 0)
 
 const isComplete = (p: Plan): boolean => p.done >= p.steps.length
 
@@ -316,6 +324,23 @@ async function dismissBand($: EngineInterface): Promise<void> {
   await update($, wave, w => ({ ...w, isHidden: true }))
 }
 
+async function compactNow($: EngineInterface): Promise<void> {
+  let isAlreadyRunning = false
+  await update($, context, c => {
+    isAlreadyRunning = c.isCompacting
+    return { ...c, isCompacting: true }
+  })
+  if (isAlreadyRunning) return
+  try {
+    const result = await $.session.compact()
+    if (!('skip' in result)) await update($, context, () => FRESH_CONTEXT)
+  } catch (err) {
+    $.ui.toast(`Couldn't compact: ${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    await update($, context, c => ({ ...c, isCompacting: false }))
+  }
+}
+
 const ENDED: Partial<Record<AgentStatus, RunStatus>> = { completed: 'done', failed: 'failed', killed: 'stopped' }
 
 async function settleEndedAgents($: EngineInterface, list: AgentRun[], at: number): Promise<void> {
@@ -352,8 +377,27 @@ export const register: Register = on => {
       description: "Show or hide the Agent Monitor panel: Claude's current plan and every subagent with its model, context, estimated cost and time",
     })
     await $.tool.register({ name: 'progress', description: PROGRESS_DESCRIPTION, inputSchema: PROGRESS_SCHEMA })
+    await update($, context, c => ({ ...c, isCompacting: false }))
     $.clock.every(1000, () => void tick($))
     return started
+  })
+
+  on('session.measure', async ($, e, next) => {
+    const measured = await next(e)
+    const tokens = e.context.tokens ?? 0
+    await update($, context, c => ({ ...c, tokens, dismissedLevel: Math.min(c.dismissedLevel, chatLevel(tokens)) }))
+    return measured
+  })
+
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (!e.agentId && e.trigger !== 'precompute' && !('skip' in result)) await update($, context, () => FRESH_CONTEXT)
+    return result
+  })
+
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') await update($, context, () => FRESH_CONTEXT)
+    return next(e)
   })
 
   on('command.run', { command: 'agent-monitor' }, async $ => ({
@@ -501,41 +545,76 @@ export const register: Register = on => {
     const at = await read($, now)
     const agents = waveRuns.length ? summarize(waveRuns, at) : null
     const band = p && !p.isHidden ? planBand(p, agents, at, e.props.isWorking) : agents ? waveBand(agents) : null
-    if (!band) return next(e)
+    const load = await read($, context)
+    const level = chatLevel(load.tokens)
+    const isChatLong = level > load.dismissedLevel
+    if (!band && !isChatLong) return next(e)
 
     const ui = $.ui.resolve(e)
     const { Box, Text, Button } = ui
+
+    const longChat = isChatLong && (
+      <Box key="long-chat" flexDirection="row" gap={1}>
+        <Text color={level === 2 ? FAIL : AMBER}>◆</Text>
+        <Text bold>Long chat</Text>
+        <Text dimColor wrap="truncate-end">
+          · {fmtTokens(load.tokens)} tokens re-sent each message · /compact to keep going, /clear for a new task
+        </Text>
+        {load.isCompacting ? (
+          <Text dimColor>Compacting…</Text>
+        ) : e.props.isWorking ? null : (
+          <Button key="compact" label="Compact" plain onPress={() => compactNow($)} />
+        )}
+        <Button
+          key="hide-long-chat"
+          label="✕"
+          plain
+          onPress={() => update($, context, c => ({ ...c, dismissedLevel: chatLevel(c.tokens) }))}
+        />
+      </Box>
+    )
+    if (!band) return longChat
+
     const open = <Button key="open" label="Panel" plain onPress={() => void togglePane($)} />
     const dismiss = <Button key="dismiss" label="✕" plain role="dismiss" onPress={() => dismissBand($)} />
+    let progressRow
 
     if (e.surface === 'desktop' && 'Svg' in ui) {
       const { Svg } = ui
       const width = Math.max(180, Math.min(1400, (e.props.bodyColumns || 100) * 8 - 120))
-      return (
-        <Box flexDirection="row" alignItems="center" gap={1}>
+      progressRow = (
+        <Box key="progress" flexDirection="row" alignItems="center" gap={1}>
           <Svg source={bandSvg(band, width)} alt={`${band.title}: ${band.label}, ${band.detail}`} width={width} height={BAND_H} />
+          {open}
+          {dismiss}
+        </Box>
+      )
+    } else {
+      const cols = e.props.bodyColumns
+      const title = clip(band.title, Math.max(12, Math.floor(cols / 4)))
+      const barW = Math.max(6, Math.min(24, cols - title.length - band.label.length - Math.min(band.detail.length, 30) - 24))
+      progressRow = (
+        <Box key="progress" flexDirection="row" gap={1}>
+          <Text color={band.color}>{band.glyph}</Text>
+          <Text bold>{title}</Text>
+          <Text color={band.color}>{textBar(band.ratio, barW)}</Text>
+          <Text>{band.label}</Text>
+          {band.detail ? (
+            <Text dimColor wrap="truncate-end">
+              {band.detail}
+            </Text>
+          ) : null}
           {open}
           {dismiss}
         </Box>
       )
     }
 
-    const cols = e.props.bodyColumns
-    const title = clip(band.title, Math.max(12, Math.floor(cols / 4)))
-    const barW = Math.max(6, Math.min(24, cols - title.length - band.label.length - Math.min(band.detail.length, 30) - 24))
+    if (!longChat) return progressRow
     return (
-      <Box flexDirection="row" gap={1}>
-        <Text color={band.color}>{band.glyph}</Text>
-        <Text bold>{title}</Text>
-        <Text color={band.color}>{textBar(band.ratio, barW)}</Text>
-        <Text>{band.label}</Text>
-        {band.detail ? (
-          <Text dimColor wrap="truncate-end">
-            {band.detail}
-          </Text>
-        ) : null}
-        {open}
-        {dismiss}
+      <Box flexDirection="column">
+        {progressRow}
+        {longChat}
       </Box>
     )
   })
