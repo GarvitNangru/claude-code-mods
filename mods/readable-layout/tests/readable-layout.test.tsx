@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, PromptOrigin } from 'claude-code'
 
@@ -36,7 +36,7 @@ const mountPrompt = ($: Engine, surface: 'terminal' | 'desktop', text: string, o
 
 const fromEngine = { type: 'Text', text: 'engine:' } as const
 
-const expectFramed = async (ui: Awaited<ReturnType<typeof mountPrompt>>, title: string, color: string) => {
+const expectFramed = async (ui: Pick<Awaited<ReturnType<typeof mountPrompt>>, 'findAll'>, title: string, color: string) => {
   expect((await ui.findAll({ type: 'Box' })).some(b => b.props.borderStyle)).toBe(false)
   const rules = (await ui.findAll({ type: 'Text' })).filter(t => t.props.color === color && t.text.startsWith('──'))
   expect(rules.map(r => r.text.replace(/─+$/, ''))).toEqual([`── ${title} `, ''])
@@ -166,6 +166,178 @@ describe('bold text', () => {
     const ui = await mountReply($, 'terminal', ANSWER)
     expect((await ui.find({ type: 'Markdown' }))?.text).toBe(ANSWER)
     expect(await strongTexts(ui)).toEqual([])
+  })
+})
+
+const QUOTED = "Here's the message:\n\n> Hey team,\n> the build is fixed.\n\nLet me know if it reads well."
+const QUOTE_TEXT = 'Hey team,\nthe build is fixed.'
+
+const mountWide = ($: Engine, text: string, isFullscreen: boolean) =>
+  $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'terminal' as 'terminal' | 'desktop',
+    component: 'AssistantMessage',
+    props: { text, isFirstOfReply: true },
+    viewport: { columns: 60, rows: 30, isFullscreen },
+  })
+
+const indentOf = async (ui: Awaited<ReturnType<typeof mountReply>>, text: string): Promise<number> => {
+  const drawn = await ui.drawn()
+  let found = -1
+  const walk = (node: unknown, indent: number): void => {
+    if (!node || typeof node !== 'object' || found >= 0) return
+    const el = node as { type?: string; props?: Record<string, unknown>; children?: unknown[] }
+    const here = indent + (el.type === 'Box' && typeof el.props?.paddingLeft === 'number' ? el.props.paddingLeft : 0)
+    if (el.type === 'Markdown' && el.props?.text === text) found = here
+    for (const c of el.children ?? []) walk(c, here)
+  }
+  walk(drawn, 0)
+  return found
+}
+
+describe('quoted text', () => {
+  test('is drawn flush left between cornered lines, with nothing beside it', async ($, on) => {
+    engineBeneath(on)
+    const ui = await mountWide($, QUOTED, false)
+    const markdown = (await ui.findAll({ type: 'Markdown' })).map(m => m.text)
+    expect(markdown).toEqual(["Here's the message:", QUOTE_TEXT, 'Let me know if it reads well.'])
+    expect(markdown.some(t => t.includes('>'))).toBe(false)
+    expect(await indentOf(ui, QUOTE_TEXT)).toBe(0)
+    expect(await indentOf(ui, "Here's the message:")).toBe(2)
+    expect((await ui.findAll({ type: 'Box' })).some(b => b.props.backgroundColor)).toBe(false)
+    expect((await ui.find({ type: 'Text', text: 'Quote' }))?.props).toMatchObject({ bold: true, color: 'text' })
+    const top = (await ui.find({ type: 'Text', text: /⌉$/ }))?.text ?? ''
+    const bottom = (await ui.find({ type: 'Text', text: /^⌊╌+⌋$/ }))?.text ?? ''
+    expect(['⌈╌ ', 'Quote', top].join('').length).toBe(58)
+    expect(bottom.length).toBe(58)
+    expect(await ui.find({ type: 'Text', text: /▎/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Button' })).toBeUndefined()
+  })
+
+  test('bold inside a quote keeps its color', async ($, on) => {
+    engineBeneath(on)
+    const ui = await mountWide($, '> Ship **today**, please.', false)
+    expect(await strongTexts(ui)).toEqual(['today'])
+  })
+
+  test('starts where it interrupts a line and ends at a list', async ($, on) => {
+    engineBeneath(on)
+    const ui = await mountWide($, 'Send this:\n> Running late\n> today\n- then this', false)
+    expect((await ui.findAll({ type: 'Markdown' })).map(m => m.text)).toEqual(['Send this:', 'Running late\ntoday', '- then this'])
+  })
+
+  test('a one-line quote is boxed, not a note', async ($, on) => {
+    engineBeneath(on)
+    const ui = await mountWide($, '> Thanks, merged!', false)
+    await expectFramed(ui, 'Claude', 'claude')
+    expect((await ui.find({ type: 'Markdown' }))?.text).toBe('Thanks, merged!')
+  })
+
+  test('with bold set to off, quotes still lose the bar', { options: { bold: 'off' } }, async ($, on) => {
+    engineBeneath(on)
+    const ui = await mountWide($, QUOTED, false)
+    expect((await ui.findAll({ type: 'Markdown' })).map(m => m.text)).toContain(QUOTE_TEXT)
+  })
+
+  test('quotes inside code blocks stay with the engine', async ($, on) => {
+    engineBeneath(on)
+    const text = 'Example:\n\n```md\n> not a quote\n```'
+    const ui = await mountWide($, text, false)
+    expect((await ui.find({ type: 'Markdown' }))?.text).toBe(text)
+  })
+
+  test('in fullscreen, a copy button puts the quote on the clipboard as written', async ($, on) => {
+    engineBeneath(on)
+    const copied: string[] = []
+    on('ui.copy', (_, e) => {
+      copied.push(e.text)
+      return { value: { isCopied: true as const } }
+    })
+    const ui = await mountWide($, `${QUOTED}\n\n> Second one`, true)
+    expect((await ui.findAll({ type: 'Button' })).map(b => b.props.label)).toEqual(['copy', 'copy'])
+    const top = (await ui.findAll({ type: 'Text', text: /⌉$/ }))[0]?.text ?? ''
+    expect(['⌈╌ ', 'Quote', ' · ', 'copy', top].join('').length).toBe(58)
+    await ui.press({ key: 'copy:0' })
+    await ui.press({ key: 'copy:1' })
+    expect(copied).toEqual([QUOTE_TEXT, 'Second one'])
+  })
+})
+
+const START = { cwd: 'D:\\Repos\\app', surface: 'terminal', isInteractive: true } as const
+
+const hrefs = async (ui: Awaited<ReturnType<typeof mountReply>>) =>
+  (await ui.findAll({ type: 'Link' })).map(l => l.props.href)
+
+describe('links', () => {
+  test('file paths open as file links in a terminal that draws links', async ($, on) => {
+    engineBeneath(on)
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    mock.env(on, { WT_SESSION: 'x', USERPROFILE: 'C:\\Users\\me' })
+    await $.session.start(START)
+    const text = [
+      'Saved to `D:\\Repos\\app\\my notes.md` and hooks/register.tsx:42.',
+      '',
+      'Settings live in ~/.claude/settings.json, logs in (/var/log/app/run.log).',
+    ].join('\n')
+    const ui = await mountReply($, 'terminal', text)
+    expect(await hrefs(ui)).toEqual([
+      'file:///D:/Repos/app/my%20notes.md',
+      'file:///D:/Repos/app/hooks/register.tsx',
+      'file:///C:/Users/me/.claude/settings.json',
+      'file:///var/log/app/run.log',
+    ])
+    expect((await ui.find({ type: 'Text', text: /my notes\.md$/ }))?.props).toMatchObject({ color: 'permission' })
+    expect(await ui.find({ type: 'Text', text: /hooks\/register.tsx:42/ })).toBeDefined()
+  })
+
+  test('full paths inside a command in backticks are links, the rest of the command is not', async ($, on) => {
+    engineBeneath(on)
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    mock.env(on, { WT_SESSION: 'x', USERPROFILE: 'C:\\Users\\me' })
+    await $.session.start(START)
+    const text = [
+      'Run `claude --plugin-dir D:\\Repos\\app\\mods\\x`.',
+      '',
+      'Then `cd ~/proj && type "C:\\Program Files\\a.txt" --config=/etc/app/c.json src/b.ts /model`.',
+    ].join('\n')
+    const ui = await mountReply($, 'terminal', text)
+    expect(await hrefs(ui)).toEqual([
+      'file:///D:/Repos/app/mods/x',
+      'file:///C:/Users/me/proj',
+      'file:///C:/Program%20Files/a.txt',
+      'file:///etc/app/c.json',
+    ])
+    const links = await ui.findAll({ type: 'Link' })
+    const shown = ['D:\\Repos\\app\\mods\\x', '~/proj', 'C:\\Program Files\\a.txt', '/etc/app/c.json']
+    expect(links.map((l, i) => l.text.endsWith(shown[i] ?? '-'))).toEqual([true, true, true, true])
+    expect((await ui.find({ type: 'Text', text: /^claude --plugin-dir/ }))?.props).toMatchObject({ color: 'permission' })
+  })
+
+  test('words with slashes, commands and web addresses are not file links', async ($, on) => {
+    engineBeneath(on)
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    mock.env(on, { WT_SESSION: 'x' })
+    await $.session.start(START)
+    const text = '**Note:** and/or 3.5/4 run /model, see github.com/a/b.md and `npm run a/b.ts --watch`'
+    const ui = await mountReply($, 'terminal', text)
+    expect(await hrefs(ui)).toEqual([])
+  })
+
+  test('plain web addresses stay links where the mod draws the paragraph', async ($, on) => {
+    engineBeneath(on)
+    const ui = await mountReply($, 'terminal', '**Docs:** https://example.com/a_(b). And [the guide](https://example.com/g)')
+    expect(await hrefs(ui)).toEqual(['https://example.com/a_(b)', 'https://example.com/g'])
+  })
+
+  test('without a terminal that draws links, paths stay plain text', async ($, on) => {
+    engineBeneath(on)
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    mock.env(on, { TERM_PROGRAM: 'Apple_Terminal' })
+    await $.session.start(START)
+    const text = 'Saved to D:\\Repos\\app\\notes.md'
+    const ui = await mountReply($, 'terminal', text)
+    expect(await hrefs(ui)).toEqual([])
+    expect((await ui.find({ type: 'Markdown' }))?.text).toBe(text)
   })
 })
 

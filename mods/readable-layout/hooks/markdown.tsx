@@ -1,8 +1,18 @@
-import type { Elements, RenderChildren, RenderElement, TextProps } from 'claude-code'
+import type { Elements, RenderChildren, RenderElement, TextProps, UiPressArgument } from 'claude-code'
+import { codePieces, hasPath, linkPieces, type Piece, type Places } from './links'
 
 export type Emphasis = 'color' | 'highlight' | 'off'
 
-type Ui = Pick<Elements['terminal'], 'Box' | 'Text' | 'Link' | 'Markdown'>
+type Ui = Pick<Elements['terminal'], 'Box' | 'Text' | 'Link' | 'Markdown' | 'Button'>
+
+export type Draw = {
+  ui: Ui
+  emphasis: Emphasis
+  places: Places
+  width: number
+  dim?: boolean
+  copy?: (text: string, press: UiPressArgument) => void
+}
 
 type Span =
   | string
@@ -17,19 +27,21 @@ type Block =
   | { kind: 'paragraph'; lines: string[] }
   | { kind: 'list'; list: List }
 type Line = { text: string; start: number; end: number }
-type Chunk = { start: number; end: number; blocks?: Block[] }
+type Chunk = { start: number; end: number; blocks?: Block[]; quote?: string }
 type Found = { span: Span; end: number } | undefined
 
-const STRONG_STYLE: Record<Exclude<Emphasis, 'off'>, TextProps> = {
+const STRONG_STYLE: Record<Emphasis, TextProps> = {
   // The one cool accent every built-in theme defines in light, dark and ANSI variants, clear of Claude's orange.
   color: { bold: true, color: 'cyan_FOR_SUBAGENTS_ONLY' },
   highlight: { bold: true, backgroundColor: 'selectionBg' },
+  off: { bold: true },
 }
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})/
+const QUOTE = /^ {0,3}>/
 const LEFT_TO_ENGINE = [
   FENCE,
-  /^ {0,3}>/,
+  QUOTE,
   /^ {0,3}\|/,
   /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/,
   /^ {0,3}(?:=+|-+|(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})\s*$/,
@@ -43,37 +55,76 @@ const WORD = /[\p{L}\p{N}]/u
 const LINKABLE = /^(?:https?|file):/i
 const MAX_INDENT = 32
 
-export function drawMarkdown(ui: Ui, text: string, emphasis: Emphasis, dimColor = false): RenderElement {
-  const { Box, Markdown } = ui
-  const native = (t: string) => (dimColor ? <Markdown text={t} dimColor /> : <Markdown text={t} />)
-  if (emphasis === 'off') return native(text)
+export function drawMarkdown(d: Draw, text: string, indent = 0): RenderElement {
+  const { Box, Markdown } = d.ui
+  const native = (t: string) => (d.dim ? <Markdown text={t} dimColor /> : <Markdown text={t} />)
 
   const segments: Chunk[] = []
-  for (const c of splitChunks(text)) {
+  for (const c of splitChunks(text, d.emphasis !== 'off', d.places)) {
     const prev = segments.at(-1)
-    if (prev && !prev.blocks && !c.blocks) prev.end = c.end
+    if (prev && isNative(prev) && isNative(c)) prev.end = c.end
     else segments.push({ ...c })
   }
-  if (!segments.some(s => s.blocks)) return native(text)
+  if (segments.every(isNative)) return indent ? <Box paddingLeft={indent}>{native(text)}</Box> : native(text)
 
-  const blocks = blockDrawer(ui, STRONG_STYLE[emphasis], dimColor)
+  const blocks = blockDrawer(d.ui, STRONG_STYLE[d.emphasis], !!d.dim, d.places)
+  let quotes = 0
   return (
     <Box flexDirection="column">
-      {segments.map((s, i) => (
-        <Box flexDirection="column" marginTop={i ? 1 : 0}>
-          {s.blocks ? blocks(s.blocks) : native(text.slice(s.start, s.end))}
-        </Box>
-      ))}
+      {segments.map((s, i) =>
+        s.quote !== undefined ? (
+          quoteBlock(d, s.quote, i ? 1 : 0, `copy:${quotes++}`)
+        ) : (
+          <Box flexDirection="column" marginTop={i ? 1 : 0} paddingLeft={indent}>
+            {s.blocks ? blocks(s.blocks) : native(text.slice(s.start, s.end))}
+          </Box>
+        ),
+      )}
     </Box>
   )
 }
 
-function blockDrawer({ Box, Text, Link }: Ui, strong: TextProps, dim: boolean) {
-  const spans = (src: Span[]): RenderChildren =>
+const isNative = (c: Chunk): boolean => !c.blocks && c.quote === undefined
+
+// Corners above and below, nothing beside the lines: a bar or indent there would end up in text copied from the terminal.
+function quoteBlock(d: Draw, inner: string, marginTop: number, key: string): RenderElement {
+  const { Box, Text, Button } = d.ui
+  const { copy } = d
+  const used = '⌈╌ Quote ⌉'.length + (copy ? ' · copy'.length : 0)
+  return (
+    <Box flexDirection="column" marginTop={marginTop}>
+      <Box flexDirection="row">
+        <Text color="text">{'⌈╌ '}</Text>
+        <Text color="text" bold>
+          Quote
+        </Text>
+        {copy
+          ? [
+              <Text color="text">{' · '}</Text>,
+              <Button key={key} label="copy" plain onPress={press => copy(inner, press)} />,
+            ]
+          : []}
+        <Text color="text" wrap="truncate-end">
+          {` ${'╌'.repeat(Math.max(0, d.width - used))}⌉`}
+        </Text>
+      </Box>
+      {drawMarkdown({ ...d, copy: undefined }, inner)}
+      <Text color="text" wrap="truncate-end">
+        {`⌊${'╌'.repeat(Math.max(0, d.width - 2))}⌋`}
+      </Text>
+    </Box>
+  )
+}
+
+function blockDrawer({ Box, Text, Link }: Ui, strong: TextProps, dim: boolean, places: Places) {
+  const linked = (p: Piece) => (typeof p === 'string' ? p : <Link href={p.href}>{p.text}</Link>)
+  const spans = (src: Span[], linking = true): RenderChildren =>
     src.map(s => {
-      if (typeof s === 'string') return s
-      if (s.kind === 'code') return <Text color="permission">{s.text}</Text>
-      const inner = spans(s.children)
+      if (typeof s === 'string') return linking ? linkPieces(s, places).map(linked) : s
+      if (s.kind === 'code') {
+        return <Text color="permission">{linking ? codePieces(s.text, places).map(linked) : s.text}</Text>
+      }
+      const inner = spans(s.children, linking && s.kind !== 'link')
       switch (s.kind) {
         case 'strong':
           return <Text {...strong}>{inner}</Text>
@@ -163,17 +214,26 @@ function roman(n: number): string {
   return s
 }
 
-function splitChunks(text: string): Chunk[] {
+function splitChunks(text: string, strongCounts: boolean, places: Places): Chunk[] {
   const chunks: Chunk[] = []
   let cur: Line[] = []
   let fence: RegExp | undefined
+  let quoted = false
   let blankBefore = false
   const close = () => {
     while (cur.length && !cur.at(-1)?.text.trim()) cur.pop()
     const first = cur[0]
     const last = cur.at(-1)
-    if (first && last) chunks.push({ start: first.start, end: last.end, blocks: parseChunk(cur.map(l => l.text)) })
+    if (first && last) {
+      const lines = cur.map(l => l.text)
+      chunks.push(
+        quoted
+          ? { start: first.start, end: last.end, quote: lines.map(t => t.replace(/^ {0,3}> ?/, '')).join('\n') }
+          : { start: first.start, end: last.end, blocks: parseChunk(lines, strongCounts, places) },
+      )
+    }
     cur = []
+    quoted = false
   }
 
   let start = 0
@@ -189,7 +249,10 @@ function splitChunks(text: string): Chunk[] {
     } else {
       if (blankBefore && !(/^ {2,}\S/.test(line.text) && cur.some(l => ITEM.test(l.text)))) close()
       blankBefore = false
-      const open = FENCE.exec(line.text)?.[1]
+      const isQuote = QUOTE.test(line.text)
+      if (cur.length && (isQuote ? !quoted : quoted && endsQuote(line.text))) close()
+      if (!cur.length) quoted = isQuote
+      const open = quoted ? undefined : FENCE.exec(line.text)?.[1]
       if (open) fence = new RegExp(`^ {0,3}${open.charAt(0)}{${open.length},}\\s*$`)
       cur.push(line)
     }
@@ -198,8 +261,14 @@ function splitChunks(text: string): Chunk[] {
   return chunks
 }
 
-function parseChunk(lines: string[]): Block[] | undefined {
-  if (!/\*\*|__/.test(lines.join('\n'))) return
+function endsQuote(line: string): boolean {
+  return ITEM.test(line) || HEADING.test(line) || LEFT_TO_ENGINE.some(re => re.test(line))
+}
+
+function parseChunk(lines: string[], strongCounts: boolean, places: Places): Block[] | undefined {
+  const joined = lines.join('\n')
+  const mayStrong = strongCounts && /\*\*|__/.test(joined)
+  if (!mayStrong && !(places.paths && /[\\/]/.test(joined))) return
   if (/^ {4}/.test(lines[0] ?? '') || lines.some(t => LEFT_TO_ENGINE.some(re => re.test(t)))) return
 
   const blocks: Block[] = []
@@ -242,7 +311,8 @@ function parseChunk(lines: string[]): Block[] | undefined {
     }
     blank = false
   }
-  return hasStrong(blocks) ? blocks : undefined
+  const texts = blockTexts(blocks).map(parseInline)
+  return (mayStrong && texts.some(strongIn)) || texts.some(t => pathIn(t, places)) ? blocks : undefined
 }
 
 function interrupts(item: RegExpExecArray): boolean {
@@ -279,7 +349,7 @@ function place(stack: List[], blocks: Block[], item: Item, shape: Omit<List, 'it
   stack.push(list)
 }
 
-function hasStrong(blocks: Block[]): boolean {
+function blockTexts(blocks: Block[]): string[] {
   const texts: string[] = []
   const collect = (l: List): void => {
     for (const item of l.items) {
@@ -291,7 +361,15 @@ function hasStrong(blocks: Block[]): boolean {
     if (b.kind === 'list') collect(b.list)
     else texts.push(b.lines.join('\n'))
   }
-  return texts.some(t => strongIn(parseInline(t)))
+  return texts
+}
+
+function pathIn(spans: Span[], places: Places): boolean {
+  return spans.some(s => {
+    if (typeof s === 'string') return hasPath(s, places)
+    if (s.kind === 'code') return codePieces(s.text, places).some(p => typeof p !== 'string')
+    return s.kind !== 'link' && pathIn(s.children, places)
+  })
 }
 
 function strongIn(spans: Span[]): boolean {

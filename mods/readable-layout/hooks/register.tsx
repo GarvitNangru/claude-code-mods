@@ -1,9 +1,11 @@
 import type { Register, RenderElement } from 'claude-code'
-import { drawMarkdown, type Emphasis } from './markdown'
+import type { Places } from './links'
+import { drawMarkdown, type Draw, type Emphasis } from './markdown'
 
 const SHORT_NOTE_CHARS = 160
 
-const isShortNote = (text: string): boolean => !text.includes('\n') && text.length <= SHORT_NOTE_CHARS
+const isShortNote = (text: string): boolean =>
+  !text.includes('\n') && text.length <= SHORT_NOTE_CHARS && !/^ {0,3}>/.test(text)
 
 const ruleWidth = (columns: number | undefined): number => Math.max(24, (columns ?? 80) - 2)
 
@@ -13,14 +15,47 @@ const fmtDuration = (ms: number): string => {
   return m ? `${m}m ${s % 60}s` : `${s}s`
 }
 
+type Env = Record<'force' | 'wt' | 'program' | 'term' | 'vte', string | undefined>
+
+// Where the terminal cannot draw a link, the engine prints its address beside the text instead.
+const drawsLinks = (env: Env): boolean => {
+  if (env.force !== undefined) return env.force !== '0' && env.force !== 'false'
+  if (env.wt) return true
+  if (/^(?:iTerm\.app|WezTerm|vscode|ghostty)$/.test(env.program ?? '')) return true
+  if (/^(?:xterm-kitty|xterm-ghostty|wezterm|alacritty|foot)/.test(env.term ?? '')) return true
+  return Number(env.vte ?? 0) >= 5000
+}
+
 export const register: Register = (on, options) => {
   const boxesAll = options.boxes === 'all'
   const emphasis: Emphasis = options.bold === 'highlight' || options.bold === 'off' ? options.bold : 'color'
+  const places: Places = { paths: false }
+
+  on('session.start', async ($, e, next) => {
+    const [force, wt, program, term, vte, home, profile] = await Promise.all([
+      $.env.get('FORCE_HYPERLINK'),
+      $.env.get('WT_SESSION'),
+      $.env.get('TERM_PROGRAM'),
+      $.env.get('TERM'),
+      $.env.get('VTE_VERSION'),
+      $.env.get('HOME'),
+      $.env.get('USERPROFILE'),
+    ])
+    places.cwd = e.cwd
+    places.home = home || profile
+    places.paths = drawsLinks({ force, wt, program, term, vte })
+    return next(e)
+  })
 
   on('ui.render', { component: 'UserMessage' }, ($, e, next) => {
     if (e.surface !== 'terminal' || e.props.origin.kind !== 'composer' || !e.props.text.trim()) return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    return framed(Box, Text, 'You', 'suggestion', e.viewport?.columns, <Text>{e.props.text.trim()}</Text>)
+    const body = (
+      <Box paddingLeft={2}>
+        <Text>{e.props.text.trim()}</Text>
+      </Box>
+    )
+    return framed(Box, Text, 'You', 'suggestion', e.viewport?.columns, body)
   })
 
   on('ui.render', { component: 'AssistantMessage' }, ($, e, next) => {
@@ -28,16 +63,27 @@ export const register: Register = (on, options) => {
     if (e.surface !== 'terminal' || e.props.isSummary || !text) return next(e)
     const ui = $.ui.resolve(e)
     const { Box, Text } = ui
+    const draw: Draw = {
+      ui,
+      emphasis,
+      places,
+      width: ruleWidth(e.viewport?.columns),
+      copy: e.viewport?.isFullscreen
+        ? (copied, press) => {
+            void $.ui.copy({ text: copied, surface: press.surface }).then(r => $.ui.toast(r.isCopied ? 'Copied' : "Couldn't copy"))
+          }
+        : undefined,
+    }
 
     if (!boxesAll && isShortNote(text)) {
       return (
         <Box flexDirection="row" marginTop={1} paddingLeft={2}>
           <Text color="subtle">{'· '}</Text>
-          {drawMarkdown(ui, text, emphasis, true)}
+          {drawMarkdown({ ...draw, dim: true }, text)}
         </Box>
       )
     }
-    return framed(Box, Text, 'Claude', 'claude', e.viewport?.columns, drawMarkdown(ui, text, emphasis))
+    return framed(Box, Text, 'Claude', 'claude', e.viewport?.columns, drawMarkdown(draw, text, 2))
   })
 
   on('ui.render', { component: 'TurnDuration' }, ($, e, next) => {
@@ -75,9 +121,7 @@ function framed(
         <Text bold>{label}</Text>
         {'─'.repeat(Math.max(0, width - label.length - 2))}
       </Text>
-      <Box flexDirection="column" paddingLeft={2}>
-        {body}
-      </Box>
+      {body}
       <Text color={color} wrap="truncate-end">
         {'─'.repeat(width)}
       </Text>
